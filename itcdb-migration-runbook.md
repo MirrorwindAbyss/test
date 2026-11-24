@@ -121,30 +121,40 @@
 
   **Проверка:** `crontab -l | grep -v '^#'` показывает только lev1 и ARCH.
 
-- [ ] Сгенерировать KEEP на все level 0 и level 1 начиная с 17.11 (включая level 1 от 23.11).
+- [ ] Сгенерировать KEEP пачками по 100 наборов на все ещё не помеченные level 0 и level 1 начиная с 17.11. По одному набору нельзя: controlfile ~585 МБ, и каждая команда читает его заново по несколько минут.
 
   *sqlplus · старый*
 
   ```sql
-  set pages 0 lines 200 feedback off heading off trimspool on
-  spool /mnt/u03/arch/keep_all.rman
-  select distinct 'change backupset '||s.recid||' keep until time ''sysdate+30'';'
-  from v$backup_set s
-  join v$backup_piece p on p.set_stamp = s.set_stamp and p.set_count = s.set_count
-  where s.backup_type = 'I' and s.incremental_level in (0,1)
-    and s.completion_time >= date '2026-11-17' and p.status = 'A';
+  set pages 0 lines 4000 long 100000 feedback off heading off trimspool on
+  spool /mnt/u03/arch/keep_batch.rman
+  with k as (
+    select distinct s.recid
+    from v$backup_set s
+    join v$backup_piece p on p.set_stamp = s.set_stamp and p.set_count = s.set_count
+    where s.backup_type = 'I' and s.incremental_level in (0,1)
+      and s.completion_time >= date '2026-11-17' and p.status = 'A'
+      and s.keep = 'NO'
+  ),
+  g as (select recid, ceil(row_number() over (order by recid) / 100) grp from k)
+  select 'change backupset '||listagg(recid, ',') within group (order by recid)||' keep until time ''sysdate+30'';'
+  from g group by grp order by grp;
   spool off
   exit
   ```
 
-- [ ] Применить KEEP. Повторять после каждого нового level 1 (пн и пт в 02:05).
+- [ ] Применить KEEP в фоне. Повторять после каждого нового level 1 (пн и пт в 02:05): запрос возьмёт только новые наборы.
 
   *oracle · старый*
 
   ```bash
-  rman target / cmdfile=/mnt/u03/arch/keep_all.rman log=/mnt/u03/arch/keep_all.log
-  grep -c "keep attributes for the backup are changed" /mnt/u03/arch/keep_all.log
+  wc -l /mnt/u03/arch/keep_batch.rman
+  nohup rman target / cmdfile=/mnt/u03/arch/keep_batch.rman log=/mnt/u03/arch/keep_batch.log > /dev/null 2>&1 &
+  grep -c "keep attributes for the backup are changed" /mnt/u03/arch/keep_batch.log
+  grep "RMAN-" /mnt/u03/arch/keep_batch.log | head
   ```
+
+  **Проверка:** счётчик растёт, ошибок RMAN нет. Пачка из 100 наборов может идти долго — это нормально.
 
 - [ ] ⚠️ Level 0 от 17.11 и level 1 от `LEV1` полные и под KEEP.
 
